@@ -1,0 +1,66 @@
+name: Retry unavailable macOS runner
+
+on:
+  workflow_run:
+    workflows: ["Build MeloNX 2.7 Arcade V7"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      (github.event.workflow_run.conclusion == 'cancelled' ||
+       github.event.workflow_run.conclusion == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check if the build never acquired a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          title=$(jq -r '.workflow_run.display_title' "$GITHUB_EVENT_PATH")
+          case "$title" in
+            "MeloNX Arcade V7 | macos-26 | 1")
+              runner=macos-26-intel; attempt=2 ;;
+            "MeloNX Arcade V7 | macos-26-intel | 1")
+              runner=macos-26; attempt=2 ;;
+            "MeloNX Arcade V7 | macos-26 | 2")
+              runner=macos-26-intel; attempt=3 ;;
+            "MeloNX Arcade V7 | macos-26-intel | 2")
+              runner=macos-26; attempt=3 ;;
+            *)
+              echo "No further retries."
+              exit 0 ;;
+          esac
+          run_id=$(jq -r '.workflow_run.id' "$GITHUB_EVENT_PATH")
+          elapsed=$(jq -r '.workflow_run |
+            ((.updated_at | fromdateiso8601) -
+             (.created_at | fromdateiso8601))' "$GITHUB_EVENT_PATH")
+          if (( elapsed < 840 )); then
+            echo "Stopped before the normal runner acquisition timeout."
+            exit 0
+          fi
+
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/attempts/1/jobs")
+          if ! jq -e '
+            [.jobs[] |
+            select(.name == "build" and
+              (.conclusion == "cancelled" or .conclusion == "failure") and
+              ((.runner_id // 0) == 0) and
+              ((.runner_name // "") == "") and
+              ((.steps // []) | length == 0))] | length == 1
+          ' <<< "$jobs" >/dev/null; then
+            echo "Build started, or runner state is unclear. Not retrying."
+            exit 0
+          fi
+
+          echo "No runner acquired; trying $runner (attempt $attempt of 3)."
+          gh workflow run build-melonx-arcade.yml \
+            --repo "$GITHUB_REPOSITORY" --ref main \
+            -f runner="$runner" -f attempt="$attempt"

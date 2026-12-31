@@ -1,6 +1,6 @@
-# MeloNX 2.7 Arcade V8.4
-name: Build MeloNX 2.7 Arcade V8.4
-run-name: "MeloNX Arcade V8.4 | ${{ inputs.mode || 'build' }} | xcode-27"
+# MeloNX 2.7 Arcade V8.5
+name: Build MeloNX 2.7 Arcade V8.5
+run-name: "MeloNX Arcade V8.5 | ${{ inputs.mode || 'build' }} | ${{ inputs.runner || 'macos-26-intel' }}"
 
 on:
   push:
@@ -13,6 +13,11 @@ on:
         type: choice
         options: [build, verify]
         default: build
+      runner:
+        description: Intel SDK 26 compatibility build (default), or Xcode 27 full display support
+        type: choice
+        options: [macos-26-intel, xcode-27]
+        default: macos-26-intel
       allow_community_backup:
         description: Allow the community LibHac registry if official sources are unavailable
         type: boolean
@@ -593,7 +598,7 @@ jobs:
           PYTHON
           sha256sum -c libhac-feed.sha256
 
-      - name: Validate upstream Swift compiler fix
+      - name: Validate both SDK compatibility patches
         run: |
           set -euo pipefail
           mkdir -p output
@@ -613,7 +618,7 @@ jobs:
                func emulationView(_ airplay: Bool = false) -> some View {
           PATCH
           python3 - <<'PYTHON_FIX'
-          import hashlib, tarfile, tempfile, subprocess
+          import base64, hashlib, tarfile, tempfile, subprocess
           from pathlib import Path
           rel = 'src/MeloNX/MeloNX/UI/Emulation/EmulationView.swift'
           def blob(data):
@@ -631,7 +636,19 @@ jobs:
               subprocess.run(['git', 'apply', '--check', patch], cwd=d, check=True)
               subprocess.run(['git', 'apply', patch], cwd=d, check=True)
               assert blob(p.read_bytes()) == 'e866c4a07e5b4fba5b0080f25ff08548449efdee'
-          print('Verified explicit GameInfo initializer; Xcode 27 required for upstream AirPlay API.')
+          # Test the optional SDK 26 patch on the exact clean application source.
+          # The full SDK 27 build never applies this patch.
+          legacy_rel = 'src/MeloNX/MeloNX/UI/MeloNXApp.swift'
+          legacy_patch = Path('output/ExternalDisplaySDK26.patch')
+          legacy_patch.write_bytes(base64.b64decode('LS0tIGEvc3JjL01lbG9OWC9NZWxvTlgvVUkvTWVsb05YQXBwLnN3aWZ0CisrKyBiL3NyYy9NZWxvTlgvTWVsb05YL1VJL01lbG9OWEFwcC5zd2lmdApAQCAtMTc2LDEzICsxNzYsOCBAQAogICAgICAgICB2aWV3LmFkZFN1YnZpZXcoaG9zdC52aWV3KQogICAgICAgICBob3N0LmRpZE1vdmUodG9QYXJlbnQ6IHNlbGYpCiAKLSAgICAgICAgaWYgI2F2YWlsYWJsZShpT1MgMjcuMCwgKikgewotICAgICAgICAgICAgbGV0IGNvbmZpZ3VyYXRpb24gPSBVSVNjZW5lQ29uZmlndXJhdGlvbigpCi0gICAgICAgICAgICBjb25maWd1cmF0aW9uLmRlbGVnYXRlQ2xhc3MgPSBFeHRlcm5hbERpc3BsYXlTY2VuZURlbGVnYXRlLnNlbGYKLSAgICAgICAgICAgIGRpc3BsYXlSZWdpc3RyYXRpb24gPSByZWdpc3RlclNjZW5lQWNjZXNzb3J5KAotICAgICAgICAgICAgICAgIC5leHRlcm5hbE5vbkludGVyYWN0aXZlKHNjZW5lQ29uZmlndXJhdGlvbjogY29uZmlndXJhdGlvbikKLSAgICAgICAgICAgICkKLSAgICAgICAgfQorICAgICAgICAvLyBTREsgMjYgY29tcGF0aWJpbGl0eSBidWlsZDogaU9TIDI3IHNjZW5lIGFjY2Vzc29yeSByZWdpc3RyYXRpb24KKyAgICAgICAgLy8gcmVxdWlyZXMgdGhlIGlPUyAyNyBTREsuIExlYXZlIGVhcmxpZXIgZXh0ZXJuYWwtZGlzcGxheSBjb2RlIGludGFjdC4KICAgICB9CiB9CiAK'))
+          with tempfile.TemporaryDirectory() as d:
+              p = Path(d)/legacy_rel
+              p.parent.mkdir(parents=True)
+              p.write_bytes(app)
+              subprocess.run(['git', 'apply', '--check', str(legacy_patch.resolve())], cwd=d, check=True)
+              subprocess.run(['git', 'apply', str(legacy_patch.resolve())], cwd=d, check=True)
+              assert blob(p.read_bytes()) == '2110776db2db70618656be8b2af43b4186e6828c'
+          print('Verified both exact patches; SDK 26 omits only the new iOS 27 display registration.')
           PYTHON_FIX
 
       - name: Transfer verified source to Mac
@@ -646,6 +663,7 @@ jobs:
             libhac-feed.sha256
             libhac-provenance.txt
             output/SwiftCompatibility.patch
+            output/ExternalDisplaySDK26.patch
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
@@ -663,7 +681,9 @@ jobs:
     name: Build iOS IPA (macOS)
     needs: verify_sources
     if: inputs.mode != 'verify'
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    env:
+      MELO_REQUESTED_RUNNER: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 120
 
     defaults:
@@ -749,10 +769,27 @@ jobs:
           SDK="$(xcrun --sdk iphoneos --show-sdk-version)"
           echo "iPhoneOS SDK: $SDK"
 
-          if [[ "${SDK%%.*}" -lt 27 ]]; then
-            echo "::error::This revision uses iOS 27 scene accessory APIs and must build with Xcode 27."
+          if [[ "${SDK%%.*}" -lt 26 ]]; then
+            echo "::error::Need iPhoneOS 26 SDK or newer."
             exit 1
           fi
+
+          if [[ "${SDK%%.*}" -eq 26 ]]; then
+            if [[ "$MELO_REQUESTED_RUNNER" == "xcode-27" ]]; then
+              echo "::error::Full display build requires iPhoneOS SDK 27 or newer."
+              exit 1
+            fi
+            echo "::warning::Compatibility build omits the iOS 27 dedicated external display registration. Earlier display code is unchanged."
+            test "$(git -C upstream hash-object src/MeloNX/MeloNX/UI/MeloNXApp.swift)" = '8e4348118cadbf37308bd28be83e85da6f090191'
+            git -C upstream apply --check "$GITHUB_WORKSPACE/output/ExternalDisplaySDK26.patch"
+            git -C upstream apply "$GITHUB_WORKSPACE/output/ExternalDisplaySDK26.patch"
+            test "$(git -C upstream hash-object src/MeloNX/MeloNX/UI/MeloNXApp.swift)" = '2110776db2db70618656be8b2af43b4186e6828c'
+            echo "MELO_DISPLAY_PROFILE=SDK 26 compatibility: iOS 27 dedicated external display registration omitted" >> "$GITHUB_ENV"
+          else
+            test "$(git -C upstream hash-object src/MeloNX/MeloNX/UI/MeloNXApp.swift)" = '8e4348118cadbf37308bd28be83e85da6f090191'
+            echo "MELO_DISPLAY_PROFILE=SDK 27 full upstream external-display registration" >> "$GITHUB_ENV"
+          fi
+          echo "MELO_SDK_VERSION=$SDK" >> "$GITHUB_ENV"
 
           DOTNET_PATH="$(command -v dotnet)"
 
@@ -855,16 +892,16 @@ jobs:
 
           lipo -verify_arch arm64 "$APP/MeloNX"
 
-          ditto -c -k --keepParent "$STAGE/Payload" "$GITHUB_WORKSPACE/output/MeloNX_2.7_Arcade_v8.4.ipa"
+          ditto -c -k --keepParent "$STAGE/Payload" "$GITHUB_WORKSPACE/output/MeloNX_2.7_Arcade_v8.5.ipa"
 
-          unzip -tq output/MeloNX_2.7_Arcade_v8.4.ipa
+          unzip -tq output/MeloNX_2.7_Arcade_v8.5.ipa
 
           cd output
 
-          shasum -a 256 MeloNX_2.7_Arcade_v8.4.ipa > SHA256SUMS.txt
+          shasum -a 256 MeloNX_2.7_Arcade_v8.5.ipa > SHA256SUMS.txt
 
           cat > BUILD-INFO.txt <<INFO
-          Experimental unofficial MeloNX 2.7 Arcade V8.4
+          Experimental unofficial MeloNX 2.7 Arcade V8.5
           Source: https://starforgejo.dev/projects/MeloNX
           Snapshot: https://github.com/RipeStore/Melons/releases/tag/2026.10.11
           Version: $MELO_REV
@@ -872,8 +909,11 @@ jobs:
           Controller revision: $CONTROLLER_REV
           Custom source patch: MeloController_2.7_ArcadeDPad.patch
           Build compatibility patch: SwiftCompatibility.patch (explicit GameInfo initializer)
-          Xcode 27 preserves the original iOS 27 external display API.
-          License: GPL-3.0
+          Runner: $MELO_REQUESTED_RUNNER
+          iPhoneOS SDK: $MELO_SDK_VERSION
+          External display: $MELO_DISPLAY_PROFILE
+          SDK 26 only: ExternalDisplaySDK26.patch
+          Licenses: MeloNX upstream MIT notice and Melo-Controller GPL-3.0; see included LICENSE files.
           No games or firmware included.
           Normal iOS signing and provisioning required.
           Experimental eight-way digital D-pad.
@@ -890,12 +930,13 @@ jobs:
       - name: Downloadable IPA, layout and source patch
         uses: actions/upload-artifact@v4
         with:
-          name: MeloNX-2.7-Arcade-V8.4
+          name: MeloNX-2.7-Arcade-V8.5-${{ inputs.runner || 'macos-26-intel' }}
           path: |
-            output/MeloNX_2.7_Arcade_v8.4.ipa
+            output/MeloNX_2.7_Arcade_v8.5.ipa
             output/iPhone15_Arcade_v7.meloLayout
             output/MeloController_2.7_ArcadeDPad.patch
             output/SwiftCompatibility.patch
+            output/ExternalDisplaySDK26.patch
             output/SHA256SUMS.txt
             output/BUILD-INFO.txt
             output/*LICENSE.txt

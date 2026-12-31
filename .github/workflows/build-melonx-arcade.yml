@@ -1,6 +1,6 @@
-# MeloNX 2.7 Arcade V8.3
-name: Build MeloNX 2.7 Arcade V8.3
-run-name: "MeloNX Arcade V8.3 | ${{ inputs.mode || 'build' }} | ${{ inputs.runner || 'macos-26-intel' }}"
+# MeloNX 2.7 Arcade V8.4
+name: Build MeloNX 2.7 Arcade V8.4
+run-name: "MeloNX Arcade V8.4 | ${{ inputs.mode || 'build' }} | xcode-27"
 
 on:
   push:
@@ -13,11 +13,6 @@ on:
         type: choice
         options: [build, verify]
         default: build
-      runner:
-        description: macOS runner
-        type: choice
-        options: [macos-26, macos-26-intel]
-        default: macos-26-intel
       allow_community_backup:
         description: Allow the community LibHac registry if official sources are unavailable
         type: boolean
@@ -598,6 +593,47 @@ jobs:
           PYTHON
           sha256sum -c libhac-feed.sha256
 
+      - name: Validate upstream Swift compiler fix
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          cat > output/SwiftCompatibility.patch <<'PATCH'
+          --- a/src/MeloNX/MeloNX/UI/Emulation/EmulationView.swift
+          +++ b/src/MeloNX/MeloNX/UI/Emulation/EmulationView.swift
+          @@ -19,6 +19,10 @@
+               private var air = Air.shared
+               
+               @State var isConnected = false
+          +
+          +    init(game: GameInfo) {
+          +        self.game = game
+          +    }
+               
+               @ViewBuilder
+               func emulationView(_ airplay: Bool = false) -> some View {
+          PATCH
+          python3 - <<'PYTHON_FIX'
+          import hashlib, tarfile, tempfile, subprocess
+          from pathlib import Path
+          rel = 'src/MeloNX/MeloNX/UI/Emulation/EmulationView.swift'
+          def blob(data):
+              return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+          with tarfile.open('source-ready.tar.gz', 'r:gz') as archive:
+              data = archive.extractfile('upstream/' + rel).read()
+              app = archive.extractfile('upstream/src/MeloNX/MeloNX/UI/MeloNXApp.swift').read()
+          assert blob(data) == 'adc1ab60f08208f9cb470cc78f5f347f1abf1c8d', 'Unexpected EmulationView.swift revision'
+          assert blob(app) == '8e4348118cadbf37308bd28be83e85da6f090191', 'Unexpected MeloNXApp.swift revision'
+          patch = str(Path('output/SwiftCompatibility.patch').resolve())
+          with tempfile.TemporaryDirectory() as d:
+              p = Path(d)/rel
+              p.parent.mkdir(parents=True)
+              p.write_bytes(data)
+              subprocess.run(['git', 'apply', '--check', patch], cwd=d, check=True)
+              subprocess.run(['git', 'apply', patch], cwd=d, check=True)
+              assert blob(p.read_bytes()) == 'e866c4a07e5b4fba5b0080f25ff08548449efdee'
+          print('Verified explicit GameInfo initializer; Xcode 27 required for upstream AirPlay API.')
+          PYTHON_FIX
+
       - name: Transfer verified source to Mac
         if: inputs.mode != 'verify'
         uses: actions/upload-artifact@v4
@@ -609,6 +645,7 @@ jobs:
             libhac-feed/*.nupkg
             libhac-feed.sha256
             libhac-provenance.txt
+            output/SwiftCompatibility.patch
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
@@ -626,7 +663,7 @@ jobs:
     name: Build iOS IPA (macOS)
     needs: verify_sources
     if: inputs.mode != 'verify'
-    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    runs-on: xcode-27
     timeout-minutes: 120
 
     defaults:
@@ -655,6 +692,15 @@ jobs:
           grep -q 'ArcadeDPadRepresentable' upstream/.arcade/Melo-Controller/Sources/Melo-Controller/Joystick/JoystickView.swift
 
           plutil -lint upstream/src/MeloNX/MeloNX.xcodeproj/project.pbxproj
+
+      - name: Apply verified Swift initializer compatibility fix
+        run: |
+          set -euo pipefail
+          test "$(git -C upstream hash-object src/MeloNX/MeloNX/UI/Emulation/EmulationView.swift)" = 'adc1ab60f08208f9cb470cc78f5f347f1abf1c8d'
+          git -C upstream apply --check "$GITHUB_WORKSPACE/output/SwiftCompatibility.patch"
+          git -C upstream apply "$GITHUB_WORKSPACE/output/SwiftCompatibility.patch"
+          test "$(git -C upstream hash-object src/MeloNX/MeloNX/UI/Emulation/EmulationView.swift)" = 'e866c4a07e5b4fba5b0080f25ff08548449efdee'
+          test "$(git -C upstream hash-object src/MeloNX/MeloNX/UI/MeloNXApp.swift)" = '8e4348118cadbf37308bd28be83e85da6f090191'
 
       - name: Use preflighted local LibHac package
         run: |
@@ -703,8 +749,8 @@ jobs:
           SDK="$(xcrun --sdk iphoneos --show-sdk-version)"
           echo "iPhoneOS SDK: $SDK"
 
-          if [[ "${SDK%%.*}" -lt 26 ]]; then
-            echo "::error::This MeloNX revision needs iPhoneOS 26 SDK or newer."
+          if [[ "${SDK%%.*}" -lt 27 ]]; then
+            echo "::error::This revision uses iOS 27 scene accessory APIs and must build with Xcode 27."
             exit 1
           fi
 
@@ -809,22 +855,24 @@ jobs:
 
           lipo -verify_arch arm64 "$APP/MeloNX"
 
-          ditto -c -k --keepParent "$STAGE/Payload" "$GITHUB_WORKSPACE/output/MeloNX_2.7_Arcade_v8.3.ipa"
+          ditto -c -k --keepParent "$STAGE/Payload" "$GITHUB_WORKSPACE/output/MeloNX_2.7_Arcade_v8.4.ipa"
 
-          unzip -tq output/MeloNX_2.7_Arcade_v8.3.ipa
+          unzip -tq output/MeloNX_2.7_Arcade_v8.4.ipa
 
           cd output
 
-          shasum -a 256 MeloNX_2.7_Arcade_v8.3.ipa > SHA256SUMS.txt
+          shasum -a 256 MeloNX_2.7_Arcade_v8.4.ipa > SHA256SUMS.txt
 
           cat > BUILD-INFO.txt <<INFO
-          Experimental unofficial MeloNX 2.7 Arcade V8.3
+          Experimental unofficial MeloNX 2.7 Arcade V8.4
           Source: https://starforgejo.dev/projects/MeloNX
           Snapshot: https://github.com/RipeStore/Melons/releases/tag/2026.10.11
           Version: $MELO_REV
           Controller: https://github.com/stossy11/Melo-Controller
           Controller revision: $CONTROLLER_REV
           Custom source patch: MeloController_2.7_ArcadeDPad.patch
+          Build compatibility patch: SwiftCompatibility.patch (explicit GameInfo initializer)
+          Xcode 27 preserves the original iOS 27 external display API.
           License: GPL-3.0
           No games or firmware included.
           Normal iOS signing and provisioning required.
@@ -842,11 +890,12 @@ jobs:
       - name: Downloadable IPA, layout and source patch
         uses: actions/upload-artifact@v4
         with:
-          name: MeloNX-2.7-Arcade-V8.3
+          name: MeloNX-2.7-Arcade-V8.4
           path: |
-            output/MeloNX_2.7_Arcade_v8.3.ipa
+            output/MeloNX_2.7_Arcade_v8.4.ipa
             output/iPhone15_Arcade_v7.meloLayout
             output/MeloController_2.7_ArcadeDPad.patch
+            output/SwiftCompatibility.patch
             output/SHA256SUMS.txt
             output/BUILD-INFO.txt
             output/*LICENSE.txt

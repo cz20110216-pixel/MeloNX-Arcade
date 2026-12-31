@@ -1,10 +1,26 @@
 # MeloNX 2.7 + experimental iPhone 15 arcade D-pad.
 # Upstream: https://starforgejo.dev/projects/MeloNX (GPL-3.0)
 # Controller: https://github.com/stossy11/Melo-Controller (GPL-3.0)
+
 name: Build MeloNX 2.7 Arcade V7
+
+run-name: "MeloNX Arcade V7 | ${{ inputs.runner }} | ${{ inputs.attempt }}"
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS runner
+        type: choice
+        options:
+          - macos-26
+          - macos-26-intel
+        default: macos-26
+      attempt:
+        description: Attempt number (leave at 1)
+        type: choice
+        options: ['1', '2', '3']
+        default: '1'
 
 permissions:
   contents: read
@@ -21,7 +37,7 @@ env:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 100
     defaults:
       run:

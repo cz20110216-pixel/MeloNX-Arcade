@@ -1,6 +1,6 @@
-# MeloNX 2.7 Arcade V8.2
-name: Build MeloNX 2.7 Arcade V8.2
-run-name: "MeloNX Arcade V8.2 | ${{ inputs.mode || 'build' }} | ${{ inputs.runner || 'macos-26-intel' }}"
+# MeloNX 2.7 Arcade V8.3
+name: Build MeloNX 2.7 Arcade V8.3
+run-name: "MeloNX Arcade V8.3 | ${{ inputs.mode || 'build' }} | ${{ inputs.runner || 'macos-26-intel' }}"
 
 on:
   push:
@@ -555,8 +555,11 @@ jobs:
                           values = {xml_local(e): e.text for e in metadata}
                           if values.get("id", "").lower() != package_id.lower():
                               raise ValueError("Package ID mismatch")
-                          if values.get("version", "").lower() != version.lower():
-                              raise ValueError("Package version mismatch")
+                          # NuGet identity excludes SemVer +build metadata (Microsoft package versioning).
+                          actual_version = values.get("version") or ""
+                          print(f"Manifest version: {actual_version}; requested: {version}", flush=True)
+                          if actual_version.split("+", 1)[0].lower() != version.split("+", 1)[0].lower():
+                              raise ValueError(f"Package version mismatch: {actual_version!r} vs {version!r}")
                           if not any(p.lower().startswith("lib/") and p.lower().endswith(".dll") for p in z.namelist()):
                               raise ValueError("Package contains no managed library")
                       return url, payload
@@ -806,16 +809,16 @@ jobs:
 
           lipo -verify_arch arm64 "$APP/MeloNX"
 
-          ditto -c -k --keepParent "$STAGE/Payload" "$GITHUB_WORKSPACE/output/MeloNX_2.7_Arcade_v8.2.ipa"
+          ditto -c -k --keepParent "$STAGE/Payload" "$GITHUB_WORKSPACE/output/MeloNX_2.7_Arcade_v8.3.ipa"
 
-          unzip -tq output/MeloNX_2.7_Arcade_v8.2.ipa
+          unzip -tq output/MeloNX_2.7_Arcade_v8.3.ipa
 
           cd output
 
-          shasum -a 256 MeloNX_2.7_Arcade_v8.2.ipa > SHA256SUMS.txt
+          shasum -a 256 MeloNX_2.7_Arcade_v8.3.ipa > SHA256SUMS.txt
 
           cat > BUILD-INFO.txt <<INFO
-          Experimental unofficial MeloNX 2.7 Arcade V8.2
+          Experimental unofficial MeloNX 2.7 Arcade V8.3
           Source: https://starforgejo.dev/projects/MeloNX
           Snapshot: https://github.com/RipeStore/Melons/releases/tag/2026.10.11
           Version: $MELO_REV
@@ -839,9 +842,9 @@ jobs:
       - name: Downloadable IPA, layout and source patch
         uses: actions/upload-artifact@v4
         with:
-          name: MeloNX-2.7-Arcade-V8.2
+          name: MeloNX-2.7-Arcade-V8.3
           path: |
-            output/MeloNX_2.7_Arcade_v8.2.ipa
+            output/MeloNX_2.7_Arcade_v8.3.ipa
             output/iPhone15_Arcade_v7.meloLayout
             output/MeloController_2.7_ArcadeDPad.patch
             output/SHA256SUMS.txt

@@ -1,6 +1,6 @@
-# MeloNX 2.7 Arcade V8.1
-name: Build MeloNX 2.7 Arcade V8.1
-run-name: "MeloNX Arcade V8.1 | ${{ inputs.mode || 'build' }} | ${{ inputs.runner || 'macos-26' }}"
+# MeloNX 2.7 Arcade V8.2
+name: Build MeloNX 2.7 Arcade V8.2
+run-name: "MeloNX Arcade V8.2 | ${{ inputs.mode || 'build' }} | ${{ inputs.runner || 'macos-26-intel' }}"
 
 on:
   push:
@@ -17,7 +17,11 @@ on:
         description: macOS runner
         type: choice
         options: [macos-26, macos-26-intel]
-        default: macos-26
+        default: macos-26-intel
+      allow_community_backup:
+        description: Allow the community LibHac registry if official sources are unavailable
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -452,6 +456,145 @@ jobs:
             source-ready.sha256
           key: melonx-v81-source-13700519f-c049ce88a-8e3e1b16
 
+      - name: Preflight exact LibHac dependency on Linux
+        env:
+          ALLOW_COMMUNITY_BACKUP: ${{ inputs.allow_community_backup && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          """Resolve only the exact pinned LibHac package before scheduling macOS."""
+          import hashlib
+          import io
+          import json
+          import os
+          import re
+          import tarfile
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import xml.etree.ElementTree as ET
+          import zipfile
+          from pathlib import Path
+
+          def xml_local(element):
+              return element.tag.rsplit("}", 1)[-1]
+
+          with tarfile.open("source-ready.tar.gz", "r:gz") as archive:
+              config = ET.fromstring(archive.extractfile("upstream/nuget.config").read())
+              props = ET.fromstring(archive.extractfile("upstream/Directory.Packages.props").read())
+
+          package_id = "Ryujinx.LibHac"
+          versions = {
+              e.attrib["Version"]
+              for e in props.iter()
+              if xml_local(e) == "PackageVersion"
+              and e.get("Include", "").lower() == package_id.lower()
+              and "Version" in e.attrib
+          }
+          if len(versions) != 1:
+              raise SystemExit(f"Cannot determine unique pinned {package_id} version: {versions}")
+          version = versions.pop()
+          if not re.fullmatch(r"[0-9][0-9A-Za-z.+-]*", version):
+              raise SystemExit(f"Unexpected non-exact dependency version: {version}")
+          source = [
+              e.get("value") for group in config
+              if xml_local(group) == "packageSources" for e in group
+              if xml_local(e) == "add" and e.get("key") == "LibHacAlpha"
+          ]
+          if len(source) != 1 or not source[0]:
+              raise SystemExit("Expected one LibHacAlpha package source")
+          print(f"Exact required package: {package_id} {version}", flush=True)
+          print(f"Original source: {source[0]}", flush=True)
+
+          # Prefer the source pinned upstream, then the project's current/previous
+          # registry, then NuGet.org. Last resort: the community archive maintainer's
+          # documented backup (not an official registry).
+          feeds = list(dict.fromkeys([
+              source[0],
+              "https://git.ryujinx.app/api/packages/projects/nuget/index.json",
+              "https://git.ryujinx.app/api/packages/ryubing/nuget/index.json",
+              "https://git.ryujinx.app/api/v4/projects/17/packages/nuget/index.json",
+              "https://api.nuget.org/v3/index.json",
+              "https://nuget.ryulynx.org/v3/index.json",
+          ]))
+          name = f"{package_id.lower()}.{version.lower()}.nupkg"
+
+          def get(url, limit):
+              if urllib.parse.urlsplit(url).scheme != "https":
+                  raise ValueError(f"Not HTTPS: {url}")
+              req = urllib.request.Request(url, headers={"User-Agent": "MeloNX-Arcade-dependency-preflight"})
+              with urllib.request.urlopen(req, timeout=20) as response:
+                  if urllib.parse.urlsplit(response.geturl()).scheme != "https":
+                      raise ValueError("Non-HTTPS redirect")
+                  data = response.read(limit + 1)
+                  if len(data) > limit:
+                      raise ValueError("Response exceeds limit")
+                  return data
+
+          def resolve(feed):
+              service = json.loads(get(feed, 4 * 1024 * 1024))
+              bases = [
+                  r["@id"] for r in service["resources"]
+                  if str(r.get("@type", "")).startswith("PackageBaseAddress/")
+              ]
+              if not bases:
+                  raise ValueError("NuGet v3 feed has no PackageBaseAddress")
+              errors = []
+              for base in bases:
+                  try:
+                      url = base.rstrip("/") + "/" + package_id.lower() + "/" + version.lower() + "/" + name
+                      payload = get(url, 128 * 1024 * 1024)
+                      with zipfile.ZipFile(io.BytesIO(payload)) as z:
+                          if z.testzip() is not None:
+                              raise ValueError("Invalid package ZIP")
+                          specs = [p for p in z.namelist() if p.lower().endswith(".nuspec") and "/" not in p]
+                          if len(specs) != 1:
+                              raise ValueError("Expected one package manifest")
+                          spec = ET.fromstring(z.read(specs[0]))
+                          metadata = next(e for e in spec if xml_local(e) == "metadata")
+                          values = {xml_local(e): e.text for e in metadata}
+                          if values.get("id", "").lower() != package_id.lower():
+                              raise ValueError("Package ID mismatch")
+                          if values.get("version", "").lower() != version.lower():
+                              raise ValueError("Package version mismatch")
+                          if not any(p.lower().startswith("lib/") and p.lower().endswith(".dll") for p in z.namelist()):
+                              raise ValueError("Package contains no managed library")
+                      return url, payload
+                  except (OSError, ValueError, KeyError, StopIteration, zipfile.BadZipFile, ET.ParseError) as exc:
+                      errors.append(str(exc))
+              raise ValueError("; ".join(errors))
+
+          for feed in feeds:
+              print(f"Checking {feed}", flush=True)
+              try:
+                  package_url, payload = resolve(feed)
+              except (OSError, ValueError, KeyError, StopIteration, zipfile.BadZipFile, ET.ParseError) as exc:
+                  print(f"Unavailable: {exc}", flush=True)
+                  continue
+              directory = Path("libhac-feed")
+              directory.mkdir(exist_ok=True)
+              file = directory / name
+              file.write_bytes(payload)
+              digest = hashlib.sha256(payload).hexdigest()
+              Path("libhac-feed.sha256").write_text(f"{digest}  {file.as_posix()}\n")
+              provenance = (
+                  f"Dependency: {package_id} {version}\n"
+                  f"Registry: {feed}\n"
+                  f"Package URL: {package_url}\n"
+                  f"SHA256: {digest}\n"
+              )
+              if urllib.parse.urlsplit(feed).hostname == "nuget.ryulynx.org":
+                  provenance += "Community backup registry; original publisher checksum unavailable.\n"
+              Path("libhac-provenance.txt").write_text(provenance)
+              print(provenance, flush=True)
+              if urllib.parse.urlsplit(feed).hostname == 'nuget.ryulynx.org' and os.environ.get('ALLOW_COMMUNITY_BACKUP') != 'true':
+                  raise SystemExit('Exact package found in community backup only; explicit approval required before using it in a build.')
+              break
+          else:
+              raise SystemExit("Exact LibHac dependency unavailable from all checked registries; macOS build will not start.")
+          PYTHON
+          sha256sum -c libhac-feed.sha256
+
       - name: Transfer verified source to Mac
         if: inputs.mode != 'verify'
         uses: actions/upload-artifact@v4
@@ -460,6 +603,9 @@ jobs:
           path: |
             source-ready.tar.gz
             source-ready.sha256
+            libhac-feed/*.nupkg
+            libhac-feed.sha256
+            libhac-provenance.txt
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
@@ -477,7 +623,7 @@ jobs:
     name: Build iOS IPA (macOS)
     needs: verify_sources
     if: inputs.mode != 'verify'
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 120
 
     defaults:
@@ -506,6 +652,32 @@ jobs:
           grep -q 'ArcadeDPadRepresentable' upstream/.arcade/Melo-Controller/Sources/Melo-Controller/Joystick/JoystickView.swift
 
           plutil -lint upstream/src/MeloNX/MeloNX.xcodeproj/project.pbxproj
+
+      - name: Use preflighted local LibHac package
+        run: |
+          set -euo pipefail
+          shasum -a 256 -c libhac-feed.sha256
+          cat libhac-provenance.txt
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          path = Path("upstream/nuget.config")
+          tree = ET.parse(path)
+          root = tree.getroot()
+          sources = root.find("packageSources")
+          if sources is None:
+              raise SystemExit("Missing NuGet package sources")
+          entries = [e for e in sources.findall("add") if e.get("key") == "LibHacAlpha"]
+          if len(entries) != 1:
+              raise SystemExit("Expected one LibHacAlpha source")
+          feed = Path("libhac-feed").resolve()
+          packages = list(feed.glob("*.nupkg"))
+          if len(packages) != 1:
+              raise SystemExit("Expected one preflighted dependency package")
+          entries[0].set("value", str(feed))
+          tree.write(path, encoding="utf-8", xml_declaration=True)
+          PYTHON
 
       - name: Install .NET SDK
         uses: actions/setup-dotnet@v4
@@ -634,16 +806,16 @@ jobs:
 
           lipo -verify_arch arm64 "$APP/MeloNX"
 
-          ditto -c -k --keepParent "$STAGE/Payload" "$GITHUB_WORKSPACE/output/MeloNX_2.7_Arcade_v8.1.ipa"
+          ditto -c -k --keepParent "$STAGE/Payload" "$GITHUB_WORKSPACE/output/MeloNX_2.7_Arcade_v8.2.ipa"
 
-          unzip -tq output/MeloNX_2.7_Arcade_v8.1.ipa
+          unzip -tq output/MeloNX_2.7_Arcade_v8.2.ipa
 
           cd output
 
-          shasum -a 256 MeloNX_2.7_Arcade_v8.1.ipa > SHA256SUMS.txt
+          shasum -a 256 MeloNX_2.7_Arcade_v8.2.ipa > SHA256SUMS.txt
 
           cat > BUILD-INFO.txt <<INFO
-          Experimental unofficial MeloNX 2.7 Arcade V8.1
+          Experimental unofficial MeloNX 2.7 Arcade V8.2
           Source: https://starforgejo.dev/projects/MeloNX
           Snapshot: https://github.com/RipeStore/Melons/releases/tag/2026.10.11
           Version: $MELO_REV
@@ -656,6 +828,8 @@ jobs:
           Experimental eight-way digital D-pad.
           INFO
 
+          cat ../libhac-provenance.txt >> BUILD-INFO.txt
+
           cp ../upstream/LICENSE.txt MeloNX-LICENSE.txt
 
           if [[ -f ../upstream/.arcade/Melo-Controller/LICENSE ]]; then
@@ -665,9 +839,9 @@ jobs:
       - name: Downloadable IPA, layout and source patch
         uses: actions/upload-artifact@v4
         with:
-          name: MeloNX-2.7-Arcade-V8.1
+          name: MeloNX-2.7-Arcade-V8.2
           path: |
-            output/MeloNX_2.7_Arcade_v8.1.ipa
+            output/MeloNX_2.7_Arcade_v8.2.ipa
             output/iPhone15_Arcade_v7.meloLayout
             output/MeloController_2.7_ArcadeDPad.patch
             output/SHA256SUMS.txt

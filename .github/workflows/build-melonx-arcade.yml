@@ -1,6 +1,6 @@
-# MeloNX 2.7 Arcade V8.5
-name: Build MeloNX 2.7 Arcade V8.5
-run-name: "MeloNX Arcade V8.5 | ${{ inputs.mode || 'build' }} | ${{ inputs.runner || 'macos-26-intel' }}"
+# MeloNX 2.7 Arcade V8.6
+name: Build MeloNX 2.7 Arcade V8.6
+run-name: "MeloNX Arcade V8.6 | ${{ inputs.mode || 'build' }} | ${{ inputs.runner || 'macos-26-intel' }}"
 
 on:
   push:
@@ -761,6 +761,7 @@ jobs:
           key: nuget-v8-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('upstream/global.json', 'upstream/Directory.Packages.props', 'upstream/nuget.config', 'upstream/**/*.csproj') }}
 
       - name: Check Xcode and .NET versions
+        id: toolchain
         run: |
           set -euo pipefail
 
@@ -818,6 +819,90 @@ jobs:
           dotnet --version
           dotnet --info
 
+          # Cache only the native Release binary, for the exact source and toolchain.
+          # Include the selected SDK, Xcode build, .NET version, and package digest.
+          CORE_KEY="$(
+            {
+              printf '%s\n' "$MELO_REV" "$SNAPSHOT_SHA" "$SDK"
+              xcodebuild -version
+              dotnet --version
+              cat ../libhac-feed.sha256
+              shasum -a 256 distribution/ios/build.sh | awk '{print $1}'
+            } | shasum -a 256 | awk '{print $1}'
+          )"
+          [[ "$CORE_KEY" =~ ^[0-9a-f]{64}$ ]]
+          echo "core_key=$CORE_KEY" >> "$GITHUB_OUTPUT"
+
+      - name: Restore verified native emulator core
+        id: native-cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: |
+            upstream/src/Ryujinx.Library/bin/Release/net10.0/ios-arm64/native/Ryujinx.Library.dylib
+            upstream/src/Ryujinx.Library/bin/Release/net10.0/ios-arm64/native/arcade-core.sha256
+          key: melonx-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.core_key }}
+
+      - name: Build or validate the native Release emulator core
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          NATIVE="src/Ryujinx.Library/bin/Release/net10.0/ios-arm64/native"
+          validate_core() {
+            (
+              cd "$NATIVE" &&
+              test -s Ryujinx.Library.dylib &&
+              test -s arcade-core.sha256 &&
+              shasum -a 256 -c arcade-core.sha256 &&
+              lipo -verify_arch arm64 Ryujinx.Library.dylib
+            )
+          }
+
+          if validate_core; then
+            echo "Reusing verified native Release core."
+          else
+            rm -f "$NATIVE/Ryujinx.Library.dylib" "$NATIVE/arcade-core.sha256"
+            bash distribution/ios/build.sh 2>&1 | tee "$GITHUB_WORKSPACE/output/native-core.log"
+            (
+              cd "$NATIVE"
+              test -s Ryujinx.Library.dylib
+              lipo -verify_arch arm64 Ryujinx.Library.dylib
+              shasum -a 256 Ryujinx.Library.dylib > arcade-core.sha256
+            )
+            validate_core
+          fi
+
+          cp "$NATIVE/arcade-core.sha256" "$GITHUB_WORKSPACE/output/NATIVE-CORE-SHA256.txt"
+
+      - name: Save native core immediately, before Swift compilation
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: |
+            upstream/src/Ryujinx.Library/bin/Release/net10.0/ios-arm64/native/Ryujinx.Library.dylib
+            upstream/src/Ryujinx.Library/bin/Release/net10.0/ios-arm64/native/arcade-core.sha256
+          key: melonx-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.core_key }}
+
+      - name: Reuse exact native core in the Xcode dependency target
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          # The Xcode legacy target executes this script. The core is now
+          # built and checksum-verified, so do not invoke dotnet again.
+          cat > distribution/ios/build.sh <<'CORE_SCRIPT'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$(dirname "$0")/../.."
+          cd src/Ryujinx.Library/bin/Release/net10.0/ios-arm64/native
+          test -s Ryujinx.Library.dylib
+          shasum -a 256 -c arcade-core.sha256
+          lipo -verify_arch arm64 Ryujinx.Library.dylib
+          echo "Using the previously built native Release emulator core."
+          CORE_SCRIPT
+          bash -n distribution/ios/build.sh
+          bash distribution/ios/build.sh
+
       - name: Resolve Swift packages
         working-directory: upstream
         run: |
@@ -829,7 +914,7 @@ jobs:
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/MeloNX-SPM" \
             2>&1 | tee "$GITHUB_WORKSPACE/output/resolve.log"
 
-      - name: Build iOS app and native emulator core
+      - name: Build iOS app with Swift optimizer compatibility mode
         working-directory: upstream
         run: |
           set -euo pipefail
@@ -847,6 +932,8 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            SWIFT_OPTIMIZATION_LEVEL=-Onone \
+            SWIFT_COMPILATION_MODE=singlefile \
             2>&1 | tee "$GITHUB_WORKSPACE/output/build.log"
 
       - name: Package IPA and preserve original entitlements
@@ -892,16 +979,16 @@ jobs:
 
           lipo -verify_arch arm64 "$APP/MeloNX"
 
-          ditto -c -k --keepParent "$STAGE/Payload" "$GITHUB_WORKSPACE/output/MeloNX_2.7_Arcade_v8.5.ipa"
+          ditto -c -k --keepParent "$STAGE/Payload" "$GITHUB_WORKSPACE/output/MeloNX_2.7_Arcade_v8.6.ipa"
 
-          unzip -tq output/MeloNX_2.7_Arcade_v8.5.ipa
+          unzip -tq output/MeloNX_2.7_Arcade_v8.6.ipa
 
           cd output
 
-          shasum -a 256 MeloNX_2.7_Arcade_v8.5.ipa > SHA256SUMS.txt
+          shasum -a 256 MeloNX_2.7_Arcade_v8.6.ipa > SHA256SUMS.txt
 
           cat > BUILD-INFO.txt <<INFO
-          Experimental unofficial MeloNX 2.7 Arcade V8.5
+          Experimental unofficial MeloNX 2.7 Arcade V8.6
           Source: https://starforgejo.dev/projects/MeloNX
           Snapshot: https://github.com/RipeStore/Melons/releases/tag/2026.10.11
           Version: $MELO_REV
@@ -912,6 +999,9 @@ jobs:
           Runner: $MELO_REQUESTED_RUNNER
           iPhoneOS SDK: $MELO_SDK_VERSION
           External display: $MELO_DISPLAY_PROFILE
+          Swift build: Release configuration with -Onone to avoid Swift 6.3.3 EarlyPerfInliner compiler crash.
+          Native emulator core: .NET Release, unchanged build flags, cached separately by exact source and toolchain.
+          Swift interface performance and touch responsiveness require device testing.
           SDK 26 only: ExternalDisplaySDK26.patch
           Licenses: MeloNX upstream MIT notice and Melo-Controller GPL-3.0; see included LICENSE files.
           No games or firmware included.
@@ -930,14 +1020,15 @@ jobs:
       - name: Downloadable IPA, layout and source patch
         uses: actions/upload-artifact@v4
         with:
-          name: MeloNX-2.7-Arcade-V8.5-${{ inputs.runner || 'macos-26-intel' }}
+          name: MeloNX-2.7-Arcade-V8.6-${{ inputs.runner || 'macos-26-intel' }}
           path: |
-            output/MeloNX_2.7_Arcade_v8.5.ipa
+            output/MeloNX_2.7_Arcade_v8.6.ipa
             output/iPhone15_Arcade_v7.meloLayout
             output/MeloController_2.7_ArcadeDPad.patch
             output/SwiftCompatibility.patch
             output/ExternalDisplaySDK26.patch
             output/SHA256SUMS.txt
+            output/NATIVE-CORE-SHA256.txt
             output/BUILD-INFO.txt
             output/*LICENSE.txt
           if-no-files-found: error

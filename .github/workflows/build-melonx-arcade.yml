@@ -1,26 +1,20 @@
-# MeloNX 2.7 + experimental iPhone 15 arcade D-pad.
-# Upstream: https://starforgejo.dev/projects/MeloNX (GPL-3.0)
-# Controller: https://github.com/stossy11/Melo-Controller (GPL-3.0)
-
-name: Build MeloNX 2.7 Arcade V7
-
-run-name: "MeloNX Arcade V7 | ${{ inputs.runner }} | ${{ inputs.attempt }}"
+# MeloNX 2.7 Arcade V8
+name: Build MeloNX 2.7 Arcade V8
+run-name: "MeloNX Arcade V8 | ${{ inputs.mode }} | ${{ inputs.runner }}"
 
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: Verify sources only, or verify and build IPA
+        type: choice
+        options: [build, verify]
+        default: build
       runner:
         description: macOS runner
         type: choice
-        options:
-          - macos-26
-          - macos-26-intel
+        options: [macos-26, macos-26-intel]
         default: macos-26
-      attempt:
-        description: Attempt number (leave at 1)
-        type: choice
-        options: ['1', '2', '3']
-        default: '1'
 
 permissions:
   contents: read
@@ -32,59 +26,343 @@ concurrency:
 env:
   MELO_REV: 13700519f3abc4e6d7ed8a065b118b2cc59bcd67
   CONTROLLER_REV: c049ce88a5635bddcd88e1965c42aa8fc92fe961
+  SNAPSHOT_TAG: '2026.10.11'
+  SNAPSHOT_SHA: cc8b080d0f697994e1f4401c62b29381ca404d6046ade5e83ffa49aefe2ac6c9
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
   DOTNET_NOLOGO: '1'
 
 jobs:
-  build:
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 100
+  verify_sources:
+    name: Verify pinned source and arcade patch (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
+
     steps:
-      - name: Get the exact MeloNX and controller revisions
+      - name: Restore previously verified source package
+        id: source-cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: |
+            source-ready.tar.gz
+            source-ready.sha256
+          key: melonx-v8-source-v1-13700519f-c049ce88a-dfa43cfd
+
+      - name: Download exact release snapshot from GitHub
+        if: steps.source-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git init upstream
-          git -C upstream remote add origin https://starforgejo.dev/projects/MeloNX.git
-          if ! git -C upstream fetch --depth=1 origin "$MELO_REV"; then
-            git -C upstream fetch origin --tags
+          mkdir -p output downloads
+
+          for attempt in 1 2 3; do
+            if gh release download "$SNAPSHOT_TAG" --repo RipeStore/Melons \
+                --pattern "MeloNX-${SNAPSHOT_TAG}*.7z*" --dir downloads --clobber; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            sleep $((attempt * 5))
+          done
+
+          python3 - <<'PYTHON'
+          import os, re, shutil
+          from pathlib import Path
+
+          folder = Path("downloads")
+          tag = os.environ["SNAPSHOT_TAG"]
+          archive = folder / f"MeloNX-{tag}.7z"
+
+          if not archive.exists():
+              parts = list(folder.glob(f"MeloNX-{tag}_part_*.7z.part"))
+              if not parts:
+                  raise SystemExit("No matching snapshot assets")
+
+              def order(p):
+                  m = re.search(r"_part_(\d+)\.7z\.part$", p.name)
+                  if not m:
+                      raise ValueError(p.name)
+                  return int(m[1])
+
+              with archive.open("wb") as dst:
+                  for part in sorted(parts, key=order):
+                      with part.open("rb") as src:
+                          shutil.copyfileobj(src, dst, 8 * 1024 * 1024)
+
+          print(archive, archive.stat().st_size)
+          PYTHON
+
+          printf '%s  %s\n' "$SNAPSHOT_SHA" "downloads/MeloNX-$SNAPSHOT_TAG.7z" | sha256sum -c -
+
+          if command -v 7zz >/dev/null; then
+            SEVEN=7zz
+          elif command -v 7z >/dev/null; then
+            SEVEN=7z
+          else
+            sudo apt-get update
+            sudo apt-get install -y 7zip
+            SEVEN=7zz
           fi
-          git -C upstream checkout --detach "$MELO_REV"
+
+          mkdir -p snapshot
+          "$SEVEN" x -y "-osnapshot" "downloads/MeloNX-$SNAPSHOT_TAG.7z" >output/extract.log
+
+          rm -rf downloads
+          df -h .
+
+      - name: Reconstruct trusted Git checkout
+        if: steps.source-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+
+          python3 - snapshot upstream "$MELO_REV" <<'PYTHON'
+          from pathlib import Path
+          import hashlib, os, re, shutil, subprocess, sys
+
+          snapshot, destination = map(lambda s: Path(s).resolve(), sys.argv[1:3])
+          revision = sys.argv[3]
+
+          env = dict(
+              os.environ,
+              GIT_CONFIG_GLOBAL="/dev/null",
+              GIT_CONFIG_NOSYSTEM="1",
+              GIT_LFS_SKIP_SMUDGE="1",
+              GIT_TERMINAL_PROMPT="0"
+          )
+
+          def git(repo, *args, capture=False):
+              return subprocess.run(
+                  ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo), *args],
+                  check=True,
+                  env=env,
+                  stdout=subprocess.PIPE if capture else None
+              ).stdout
+
+          def inside(path):
+              path = path.resolve()
+              if not path.is_relative_to(snapshot):
+                  raise RuntimeError("Archive Git path leaves snapshot")
+              return path
+
+          def gitdir(root):
+              mark = root / ".git"
+              if mark.is_dir():
+                  return inside(mark)
+              if mark.is_file():
+                  val = mark.read_text().strip()
+                  if val.startswith("gitdir: "):
+                      return inside(root / val[8:].strip())
+              raise RuntimeError(f"No Git metadata at {root}")
+
+          def copy_regular(src, dst):
+              if not src.is_file() or src.is_symlink():
+                  raise RuntimeError(f"Not a regular Git object: {src}")
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(src, dst)
+
+          def restore(src, dst, rev):
+              meta = gitdir(src)
+              dst.mkdir(parents=True, exist_ok=True)
+              git(dst, "init", "-q")
+
+              newmeta = dst / ".git"
+              objects = meta / "objects"
+
+              if not objects.is_dir():
+                  raise RuntimeError(f"No Git objects in {meta}")
+
+              for item in objects.iterdir():
+                  if item.is_symlink():
+                      raise RuntimeError(f"Unexpected symlink: {item}")
+
+                  if re.fullmatch(r"[0-9a-f]{2}", item.name) and item.is_dir():
+                      for f in item.iterdir():
+                          if re.fullmatch(r"[0-9a-f]{38}", f.name):
+                              copy_regular(
+                                  f,
+                                  newmeta / "objects" / item.name / f.name
+                              )
+
+                  elif item.name == "pack" and item.is_dir():
+                      for f in item.iterdir():
+                          if re.fullmatch(r"pack-[0-9a-f]{40}\.(pack|idx|rev)", f.name):
+                              copy_regular(
+                                  f,
+                                  newmeta / "objects" / "pack" / f.name
+                              )
+
+              if (meta / "shallow").is_file():
+                  copy_regular(meta / "shallow", newmeta / "shallow")
+
+              tagroot = meta / "refs" / "tags"
+
+              if tagroot.is_dir():
+                  for f in tagroot.rglob("*"):
+                      if f.is_file() and not f.is_symlink():
+                          name = "refs/tags/" + f.relative_to(tagroot).as_posix()
+                          val = f.read_text().strip()
+
+                          if re.fullmatch(r"[0-9a-f]{40}", val):
+                              git(dst, "update-ref", name, val)
+
+              packed = meta / "packed-refs"
+
+              if packed.is_file() and not packed.is_symlink():
+                  for line in packed.read_text().splitlines():
+                      m = re.fullmatch(r"([0-9a-f]{40}) (refs/tags/[^\s]+)", line)
+                      if m:
+                          git(dst, "update-ref", m[2], m[1])
+
+              if git(dst, "cat-file", "-t", rev, capture=True).strip() != b"commit":
+                  raise RuntimeError(f"Pinned object is not a commit: {rev}")
+
+              git(dst, "fsck", "--full", "--no-reflogs", "--no-dangling", rev)
+              git(dst, "checkout", "--detach", rev)
+
+              if git(dst, "rev-parse", "HEAD", capture=True).decode().strip() != rev:
+                  raise RuntimeError("Wrong source revision")
+
+              entries = git(dst, "ls-files", "--stage", "-z", capture=True)
+
+              for entry in entries.split(b"\0"):
+                  if not entry:
+                      continue
+
+                  fields, path = entry.split(b"\t", 1)
+                  mode, oid, stage = fields.decode().split()
+                  rel = Path(os.fsdecode(path))
+
+                  if rel.is_absolute() or ".." in rel.parts:
+                      raise RuntimeError("Unsafe Git path")
+
+                  if mode == "160000":
+                      restore(inside(src / rel), dst / rel, oid)
+
+                  elif mode in ("100644", "100755"):
+                      target = dst / rel
+
+                      if target.is_file() and target.stat().st_size <= 1024:
+                          pointer = target.read_bytes()
+
+                          if not pointer.startswith(b"version https://git-lfs.github.com/spec/v1\n"):
+                              continue
+
+                          match = re.search(
+                              rb"(?m)^oid sha256:([0-9a-f]{64})$",
+                              pointer
+                          )
+                          size = re.search(rb"(?m)^size (\d+)$", pointer)
+
+                          if not match or not size:
+                              raise RuntimeError(f"Invalid LFS pointer: {rel}")
+
+                          digest = match[1].decode()
+
+                          candidates = [
+                              src / rel,
+                              meta / "lfs/objects" / digest[:2] / digest[2:4] / digest
+                          ]
+
+                          for candidate in candidates:
+                              c = inside(candidate)
+
+                              if not c.is_file() or c.stat().st_size != int(size[1]):
+                                  continue
+
+                              with c.open("rb") as stream:
+                                  actual = hashlib.file_digest(stream, "sha256").hexdigest()
+
+                              if actual == digest:
+                                  shutil.copyfile(c, target)
+                                  break
+                          else:
+                              raise RuntimeError(f"Missing verified LFS content: {rel}")
+
+              print(f"Verified Git tree: {rev} at {dst}", flush=True)
+
+          roots = []
+
+          for marker in snapshot.rglob("global.json"):
+              root = marker.parent
+              if (
+                  (root / "src/MeloNX/MeloNX.xcodeproj/project.pbxproj").is_file()
+                  and (root / ".git").exists()
+              ):
+                  roots.append(root)
+
+          if len(roots) != 1:
+              raise RuntimeError(f"Expected one MeloNX checkout, found {len(roots)}")
+
+          restore(roots[0], destination, revision)
+          PYTHON
+
+          rm -rf snapshot
+
           test "$(git -C upstream rev-parse HEAD)" = "$MELO_REV"
-          git -C upstream submodule update --init --recursive
-          mkdir -p upstream/.arcade
-          git init upstream/.arcade/Melo-Controller
+          test -f upstream/global.json
+          test -f upstream/distribution/ios/build.sh
+          test -f upstream/src/MeloNX/MeloNX.xcodeproj/project.pbxproj
+
+          mkdir -p output
+
+      - name: Fetch pinned Melo-Controller
+        if: steps.source-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+
+          mkdir -p upstream/.arcade/Melo-Controller
+
+          git init -q upstream/.arcade/Melo-Controller
           git -C upstream/.arcade/Melo-Controller remote add origin https://github.com/stossy11/Melo-Controller.git
+
           if ! git -C upstream/.arcade/Melo-Controller fetch --depth=1 origin "$CONTROLLER_REV"; then
             git -C upstream/.arcade/Melo-Controller fetch origin --tags
           fi
+
           git -C upstream/.arcade/Melo-Controller checkout --detach "$CONTROLLER_REV"
+
           test "$(git -C upstream/.arcade/Melo-Controller rev-parse HEAD)" = "$CONTROLLER_REV"
-          mkdir -p output
+
+          git -C upstream/.arcade/Melo-Controller fsck --full --no-dangling
 
       - name: Materialize the V7 patch and layout
+        if: steps.source-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+
           python3 - <<'PYTHON'
           import base64, gzip, hashlib
           from pathlib import Path
+
           data = gzip.decompress(base64.b64decode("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"))
+
           assert hashlib.sha256(data).hexdigest() == "dfa43cfd5be494028c1ba46e37b487d4dea5584a80c1995a9cb62e6abccdd5e9"
+
           Path("output/MeloController_2.7_ArcadeDPad.patch").write_bytes(data)
+
           data = gzip.decompress(base64.b64decode("H4sIAAAAAAACA9WWX2+CMBTF3/0UxGdt+g9a9rbFp2UPy+aSLcsekCI6CRioWRbjd9/VIXYakQy6ZG/0NITfPZzb23XPcfqTldZZWvSvnDUsQbiuHmGhloEaZ7fZZ6Hn4SKBrWmQFNFgvz+bKxWlJ3I2nRaRBvm1VBxnSAhF1GeDSuESCSrK5Vv1bhEGSQSvEkSoV6k6i+OdvPvQTt18b/ZvbAEzgTB2D8BDhiij7YGfLQG7R7wUI0967XlfLPFKgij/4S8IgrUHngThwlYohERMGCmGXPsI87pYYCybUKv7QI2yj/RX5Dpf1YKD14QRE9tDNdAYicbMd9FUW2H2Ib/cRMbIZawT5od5PLMDLQjyKLVD/bT8m2xw8N1tTZxALh5n2SpRUW6nGzkHb6Vnmo0o4TXkviCN0bd0VvzGB2B8/thoyjnO53Fsy2EmMJLciDNxYWrXDJXGFufbDrQbD08iyQx20Sn6P4jHDtRqPobUIzBHePcmFzrIta2LEvbhkBbmuSFoyyHeK9H77yWhcaXetuke3Cxpe0+J82yVquNYnCkG5KhJhafT/tIQ8istyMNARSMYNyXUaaQu1tIk+WUt3XTD4R/0Nr0vW4kPvNgMAAA="))
+
           assert hashlib.sha256(data).hexdigest() == "bab7a142b40a8f6b1d78d51e7ddfe3d03e875d602a75bafe0aaee35998e720c9"
+
           Path("output/iPhone15_Arcade_v7.meloLayout").write_bytes(data)
           PYTHON
+
           git -C upstream/.arcade/Melo-Controller apply --check "$GITHUB_WORKSPACE/output/MeloController_2.7_ArcadeDPad.patch"
+
           git -C upstream/.arcade/Melo-Controller apply "$GITHUB_WORKSPACE/output/MeloController_2.7_ArcadeDPad.patch"
+
           git -C upstream/.arcade/Melo-Controller diff --check
+
           grep -q 'ArcadeDPadRepresentable' upstream/.arcade/Melo-Controller/Sources/Melo-Controller/Joystick/JoystickView.swift
 
       - name: Use the patched local Swift package
+        if: steps.source-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+
           python3 - <<'PYTHON'
           from pathlib import Path
           import json
@@ -92,18 +370,23 @@ jobs:
 
           project = Path("upstream/src/MeloNX/MeloNX.xcodeproj/project.pbxproj")
           text = project.read_text()
+
           obj = "4E5FB8F82F9612F6005969EC"
           remote = 'XCRemoteSwiftPackageReference "Melo-Controller"'
           local = 'XCLocalSwiftPackageReference "Melo-Controller"'
+
           pattern = (
               r"(?m)^\s*" + obj + r" /\* " + re.escape(remote) +
               r" \*/ = \{\s*isa = XCRemoteSwiftPackageReference;\s*"
               r'repositoryURL = "https://github\.com/stossy11/Melo-Controller";\s*'
               r"requirement = \{\s*branch = main;\s*kind = branch;\s*\};\s*\};"
           )
+
           text, count = re.subn(pattern, "", text)
+
           if count != 1:
-              raise SystemExit(f"Expected exactly one remote controller package, found {count}")
+              raise SystemExit(f"Expected one remote controller package, found {count}")
+
           section = (
               "/* Begin XCLocalSwiftPackageReference section */\n"
               f"\t\t{obj} /* {local} */ = {{\n"
@@ -112,54 +395,158 @@ jobs:
               "\t\t};\n"
               "/* End XCLocalSwiftPackageReference section */\n\n"
           )
+
           marker = "/* Begin XCRemoteSwiftPackageReference section */"
+
           if text.count(marker) != 1:
               raise SystemExit("Swift package section not found")
+
           text = text.replace(marker, section + marker).replace(remote, local)
+
           project.write_text(text)
+
           assert (project.parent.parent / "../../.arcade/Melo-Controller/Package.swift").is_file()
 
           resolved = project.parent / "project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+
           data = json.loads(resolved.read_text())
           pins = data["pins"]
+
           data["pins"] = [
               pin for pin in pins
               if pin.get("identity", "").lower() != "melo-controller"
           ]
+
           if len(pins) - len(data["pins"]) != 1:
               raise SystemExit("Expected one Melo-Controller pin")
+
           resolved.write_text(json.dumps(data, indent=2) + "\n")
           PYTHON
+
+      - name: Package verified build input
+        if: steps.source-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          tar -czf source-ready.tar.gz upstream output
+          sha256sum source-ready.tar.gz > source-ready.sha256
+
+      - name: Verify prepared input checksum
+        run: sha256sum -c source-ready.sha256
+
+      - name: Save verified source for later builds
+        if: steps.source-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: |
+            source-ready.tar.gz
+            source-ready.sha256
+          key: melonx-v8-source-v1-13700519f-c049ce88a-dfa43cfd
+
+      - name: Transfer verified source to Mac
+        if: inputs.mode == 'build'
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-melonx-source
+          path: |
+            source-ready.tar.gz
+            source-ready.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Save source diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MeloNX-source-logs
+          path: output/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  build:
+    name: Build iOS IPA (macOS)
+    needs: verify_sources
+    if: inputs.mode == 'build'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 120
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Download verified source
+        uses: actions/download-artifact@v4
+        with:
+          name: verified-melonx-source
+
+      - name: Extract and verify exact versions
+        run: |
+          set -euo pipefail
+
+          shasum -a 256 -c source-ready.sha256
+
+          tar -xzf source-ready.tar.gz
+          rm source-ready.tar.gz source-ready.sha256
+
+          test "$(git -C upstream rev-parse HEAD)" = "$MELO_REV"
+
+          test "$(git -C upstream/.arcade/Melo-Controller rev-parse HEAD)" = "$CONTROLLER_REV"
+
+          grep -q 'ArcadeDPadRepresentable' upstream/.arcade/Melo-Controller/Sources/Melo-Controller/Joystick/JoystickView.swift
+
           plutil -lint upstream/src/MeloNX/MeloNX.xcodeproj/project.pbxproj
 
-      - name: Install .NET SDK required by upstream
+      - name: Install .NET SDK
         uses: actions/setup-dotnet@v4
         with:
           global-json-file: upstream/global.json
 
+      - name: Cache NuGet dependencies
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: ~/.nuget/packages
+          key: nuget-v8-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('upstream/global.json', 'upstream/Directory.Packages.props', 'upstream/nuget.config', 'upstream/**/*.csproj') }}
+
       - name: Check Xcode and .NET versions
         run: |
           set -euo pipefail
+
           xcodebuild -version
+
           SDK="$(xcrun --sdk iphoneos --show-sdk-version)"
           echo "iPhoneOS SDK: $SDK"
+
           if [[ "${SDK%%.*}" -lt 26 ]]; then
-            echo "::error::This MeloNX revision needs an Xcode with iPhoneOS 26 SDK or newer."
+            echo "::error::This MeloNX revision needs iPhoneOS 26 SDK or newer."
             exit 1
           fi
+
           DOTNET_PATH="$(command -v dotnet)"
+
           python3 - "$DOTNET_PATH" <<'PYTHON'
           from pathlib import Path
           import sys
           import shlex
+
           p = Path("upstream/distribution/ios/build.sh")
           s = p.read_text()
+
           expected = "\ndotnet publish "
+
           if s.count(expected) != 1:
               raise SystemExit("Unexpected upstream build script")
-          s = s.replace(expected, "\n" + shlex.quote(sys.argv[1]) + " publish ")
+
+          s = s.replace(
+              expected,
+              "\n" + shlex.quote(sys.argv[1]) + " publish "
+          )
+
           p.write_text(s)
           PYTHON
+
           cd upstream
           dotnet --version
           dotnet --info
@@ -168,16 +555,18 @@ jobs:
         working-directory: upstream
         run: |
           set -euo pipefail
+
           xcodebuild -resolvePackageDependencies \
             -project src/MeloNX/MeloNX.xcodeproj \
             -scheme MeloNX \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/MeloNX-SPM" \
             2>&1 | tee "$GITHUB_WORKSPACE/output/resolve.log"
 
-      - name: Build the iOS app and native emulator core
+      - name: Build iOS app and native emulator core
         working-directory: upstream
         run: |
           set -euo pipefail
+
           xcodebuild build \
             -project src/MeloNX/MeloNX.xcodeproj \
             -scheme MeloNX \
@@ -193,17 +582,24 @@ jobs:
             ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
             2>&1 | tee "$GITHUB_WORKSPACE/output/build.log"
 
-      - name: Package IPA and keep the original app entitlements
+      - name: Package IPA and preserve original entitlements
         run: |
           set -euo pipefail
+
           STAGE="$RUNNER_TEMP/MeloNX-IPA"
+
           mkdir -p "$STAGE/Payload"
+
           BUILT="$RUNNER_TEMP/MeloNX-Build/Build/Products/Release-iphoneos/MeloNX.app"
+
           test -d "$BUILT"
+
           ditto "$BUILT" "$STAGE/Payload/MeloNX.app"
+
           APP="$STAGE/Payload/MeloNX.app"
-          test -f "$APP/MeloNX"
           UPSTREAM="$GITHUB_WORKSPACE/upstream/src/MeloNX"
+
+          test -f "$APP/MeloNX"
           test -f "$UPSTREAM/MeloNX/MeloNX.entitlements"
           test -f "$UPSTREAM/MeloNXRamDonor/MeloNXRamDonor.entitlements"
           test -d "$APP/PlugIns/MeloNXRamDonor.appex"
@@ -211,45 +607,58 @@ jobs:
           while IFS= read -r -d '' lib; do
             codesign --force --sign - --timestamp=none "$lib"
           done < <(find "$APP" -type f -name '*.dylib' -print0)
+
           while IFS= read -r -d '' framework; do
             codesign --force --sign - --timestamp=none "$framework"
           done < <(find "$APP" -depth -type d -name '*.framework' -print0)
+
           codesign --force --sign - --timestamp=none \
             --entitlements "$UPSTREAM/MeloNXRamDonor/MeloNXRamDonor.entitlements" \
             "$APP/PlugIns/MeloNXRamDonor.appex"
+
           codesign --force --sign - --timestamp=none \
             --entitlements "$UPSTREAM/MeloNX/MeloNX.entitlements" "$APP"
 
           codesign --verify --deep --strict "$APP"
+
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist"
+
           lipo -verify_arch arm64 "$APP/MeloNX"
-          ditto -c -k --keepParent "$STAGE/Payload" "$GITHUB_WORKSPACE/output/MeloNX_2.7_Arcade_v7.ipa"
-          unzip -tq output/MeloNX_2.7_Arcade_v7.ipa
+
+          ditto -c -k --keepParent "$STAGE/Payload" "$GITHUB_WORKSPACE/output/MeloNX_2.7_Arcade_v8.ipa"
+
+          unzip -tq output/MeloNX_2.7_Arcade_v8.ipa
+
           cd output
-          shasum -a 256 MeloNX_2.7_Arcade_v7.ipa > SHA256SUMS.txt
+
+          shasum -a 256 MeloNX_2.7_Arcade_v8.ipa > SHA256SUMS.txt
+
           cat > BUILD-INFO.txt <<INFO
-          Experimental unofficial MeloNX 2.7 Arcade V7
+          Experimental unofficial MeloNX 2.7 Arcade V8
           Source: https://starforgejo.dev/projects/MeloNX
+          Snapshot: https://github.com/RipeStore/Melons/releases/tag/2026.10.11
           Version: $MELO_REV
           Controller: https://github.com/stossy11/Melo-Controller
-          Version: $CONTROLLER_REV
-          Custom source changes: MeloController_2.7_ArcadeDPad.patch (included)
-          License: GPL-3.0; see upstream licenses. No game files are included.
-          This IPA is ad-hoc signed only; normal iOS signing/provisioning is required.
-          The included V7 layout turns on fixed eight-way digital D-pad mode.
-          This is an experimental build, not an official MeloNX release.
+          Controller revision: $CONTROLLER_REV
+          Custom source patch: MeloController_2.7_ArcadeDPad.patch
+          License: GPL-3.0
+          No games or firmware included.
+          Normal iOS signing and provisioning required.
+          Experimental eight-way digital D-pad.
           INFO
+
           cp ../upstream/LICENSE.txt MeloNX-LICENSE.txt
+
           if [[ -f ../upstream/.arcade/Melo-Controller/LICENSE ]]; then
             cp ../upstream/.arcade/Melo-Controller/LICENSE Melo-Controller-LICENSE.txt
           fi
 
-      - name: Downloadable IPA, V7 layout and source patch
+      - name: Downloadable IPA, layout and source patch
         uses: actions/upload-artifact@v4
         with:
-          name: MeloNX-2.7-Arcade-V7
+          name: MeloNX-2.7-Arcade-V8
           path: |
-            output/MeloNX_2.7_Arcade_v7.ipa
+            output/MeloNX_2.7_Arcade_v8.ipa
             output/iPhone15_Arcade_v7.meloLayout
             output/MeloController_2.7_ArcadeDPad.patch
             output/SHA256SUMS.txt
@@ -259,7 +668,7 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-      - name: Save diagnostic logs even if compilation fails
+      - name: Save diagnostic logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
